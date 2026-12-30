@@ -1,0 +1,135 @@
+name: Build Redmi Note 11 Pro/Pro+ (pissarro) KernelSU-Next
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: '内核源码仓库 (默认小米官方 pissarro-s-oss，也可改为社区维护仓库)'
+        required: true
+        default: 'https://github.com/micode/xiaomi_kernel_opensource'
+      kernel_branch:
+        description: '内核源码分支'
+        required: true
+        default: 'pissarro-s-oss'
+      defconfig:
+        description: 'Defconfig 名称'
+        required: true
+        default: 'pissarro_user_defconfig'
+      ksu_branch:
+        description: 'KernelSU-Next 分支 (4.14 Non-GKI 必须使用 legacy)'
+        required: true
+        default: 'legacy'
+      disable_lto:
+        description: '关闭 LTO/CFI 以防止 GitHub Runner 7GB 内存 OOM (推荐开启)'
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            libelf-dev libncurses5-dev libssl-dev lld llvm \
+            python2 python3 rsync unzip xz-utils zip zstd
+
+      - name: Clone Clang & GCC toolchains
+        run: |
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang $HOME/toolchains/clang
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 $HOME/toolchains/gcc64
+
+      - name: Clone pissarro kernel source
+        run: |
+          git clone --depth=1 -b "${{ github.event.inputs.kernel_branch }}" \
+            "${{ github.event.inputs.kernel_repo }}" kernel_src
+
+      - name: Integrate KernelSU-Next (legacy for 4.14 Non-GKI)
+        working-directory: kernel_src
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
+            | bash -s "${{ github.event.inputs.ksu_branch }}"
+
+      - name: Configure defconfig for KernelSU-Next
+        working-directory: kernel_src
+        run: |
+          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          if [ ! -f "$DEFCONFIG_PATH" ]; then
+            echo "找不到 $DEFCONFIG_PATH，当前可用的 pissarro/mt6877 配置："
+            ls arch/arm64/configs/*pissarro* arch/arm64/configs/*mt6877* || true
+            exit 1
+          fi
+
+          cat << 'EOF' >> "$DEFCONFIG_PATH"
+
+          # === KernelSU-Next (4.14 Non-GKI Kprobe Hook) ===
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KSU_KPROBE_HOOKS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_MODULES=y
+          EOF
+
+          if [ "${{ github.event.inputs.disable_lto }}" = "true" ]; then
+            cat << 'EOF' >> "$DEFCONFIG_PATH"
+          # 关闭 LTO/CFI 防止 7GB 内存 Runner OOM
+          CONFIG_LTO=n
+          CONFIG_LTO_CLANG=n
+          CONFIG_CFI=n
+          CONFIG_CFI_CLANG=n
+          CONFIG_CFI_CLANG_SHADOW=n
+          EOF
+          fi
+
+      - name: Build Kernel (Image.gz & Image.gz-dtb)
+        working-directory: kernel_src
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$HOME/toolchains/clang/bin:$HOME/toolchains/gcc64/bin:$PATH"
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-android-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+          )
+
+          make "${MAKE_ARGS[@]}" "${{ github.event.inputs.defconfig }}"
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image.gz-dtb
+
+      - name: Collect build outputs
+        run: |
+          mkdir -p dist
+          cp kernel_src/out/arch/arm64/boot/Image.gz dist/ || true
+          cp kernel_src/out/arch/arm64/boot/Image.gz-dtb dist/ || true
+          ls -lh dist/
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pissarro-ksun-kernel
+          path: dist/
+          retention-days: 14
