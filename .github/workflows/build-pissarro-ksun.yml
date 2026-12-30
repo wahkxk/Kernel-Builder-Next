@@ -95,6 +95,12 @@ jobs:
           EOF
           fi
 
+      - name: Patch MTK 4.14 Clang -Werror compatibility
+        working-directory: kernel_src
+        run: |
+          sed -i 's/bool get_dsi_doze_state()/bool get_dsi_doze_state(void)/g' drivers/gpu/drm/mediatek/mtk_dsi.c || true
+          find drivers/ -name "Makefile" -exec sed -i 's/-Werror\b/-Wno-error/g' {} +
+
       - name: Build Kernel (Image.gz & Image.gz-dtb)
         working-directory: kernel_src
         run: |
@@ -115,6 +121,7 @@ jobs:
             OBJCOPY=llvm-objcopy
             OBJDUMP=llvm-objdump
             STRIP=llvm-strip
+            KCFLAGS="-Wno-error -Wno-strict-prototypes"
           )
 
           make "${MAKE_ARGS[@]}" "${{ github.event.inputs.defconfig }}"
