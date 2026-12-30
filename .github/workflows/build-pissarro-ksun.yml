@@ -140,6 +140,63 @@ jobs:
                   with open(vcu_mk, "w", encoding="utf-8") as f:
                       f.writelines(new_lines)
                   print("Deduplicated mtk_vcodec_mem.o in", vcu_mk)
+
+          # Backport path_umount (Linux 5.9+) 到 4.14 的 fs/namespace.c 与 fs/internal.h
+          ns_c = "fs/namespace.c"
+          if os.path.exists(ns_c):
+              with open(ns_c, "r", encoding="utf-8") as f:
+                  ns = f.read()
+              if "int path_umount(" not in ns:
+                  umount_code = (
+                      "\nstatic int can_umount(const struct path *path, int flags)\n"
+                      "{\n"
+                      "\tstruct mount *mnt = real_mount(path->mnt);\n\n"
+                      "\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))\n"
+                      "\t\treturn -EINVAL;\n"
+                      "\tif (!may_mount())\n"
+                      "\t\treturn -EPERM;\n"
+                      "\tif (path->dentry != path->mnt->mnt_root)\n"
+                      "\t\treturn -EINVAL;\n"
+                      "\tif (!check_mnt(mnt))\n"
+                      "\t\treturn -EINVAL;\n"
+                      "\tif (mnt->mnt.mnt_flags & MNT_LOCKED)\n"
+                      "\t\treturn -EINVAL;\n"
+                      "\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))\n"
+                      "\t\treturn -EPERM;\n"
+                      "\treturn 0;\n"
+                      "}\n\n"
+                      "int path_umount(struct path *path, int flags)\n"
+                      "{\n"
+                      "\tstruct mount *mnt = real_mount(path->mnt);\n"
+                      "\tint ret;\n\n"
+                      "\tret = can_umount(path, flags);\n"
+                      "\tif (!ret)\n"
+                      "\t\tret = do_umount(mnt, flags);\n\n"
+                      "\tdput(path->dentry);\n"
+                      "\tmntput_no_expire(mnt);\n"
+                      "\treturn ret;\n"
+                      "}\n\n"
+                  )
+                  anchor = "/*\n * Now umount can handle mount points"
+                  if anchor in ns:
+                      ns = ns.replace(anchor, umount_code + anchor, 1)
+                  elif "SYSCALL_DEFINE2(umount," in ns:
+                      ns = ns.replace("SYSCALL_DEFINE2(umount,", umount_code + "SYSCALL_DEFINE2(umount,", 1)
+                  else:
+                      ns = ns + umount_code
+                  with open(ns_c, "w", encoding="utf-8") as f:
+                      f.write(ns)
+                  print("Backported path_umount into", ns_c)
+
+          int_h = "fs/internal.h"
+          if os.path.exists(int_h):
+              with open(int_h, "r", encoding="utf-8") as f:
+                  ih = f.read()
+              if "path_umount(" not in ih:
+                  ih = ih.replace("extern void __init mnt_init(void);", "extern void __init mnt_init(void);\nint path_umount(struct path *path, int flags);", 1)
+                  with open(int_h, "w", encoding="utf-8") as f:
+                      f.write(ih)
+                  print("Declared path_umount in", int_h)
           PYEOF
 
       - name: Build Kernel (Image.gz & Image.gz-dtb)
@@ -162,7 +219,7 @@ jobs:
             OBJCOPY=llvm-objcopy
             OBJDUMP=llvm-objdump
             STRIP=llvm-strip
-            KCFLAGS="-Wno-error -Wno-strict-prototypes"
+            KCFLAGS="-Wno-error -Wno-strict-prototypes -fno-builtin-stpcpy"
           )
 
           make "${MAKE_ARGS[@]}" "${{ github.event.inputs.defconfig }}"
