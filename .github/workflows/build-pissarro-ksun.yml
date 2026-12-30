@@ -84,17 +84,6 @@ jobs:
           CONFIG_MODULES=y
           EOF
 
-          if [ "${{ github.event.inputs.disable_lto }}" = "true" ]; then
-            cat << 'EOF' >> "$DEFCONFIG_PATH"
-          # 关闭 LTO/CFI 防止 7GB 内存 Runner OOM
-          CONFIG_LTO=n
-          CONFIG_LTO_CLANG=n
-          CONFIG_CFI=n
-          CONFIG_CFI_CLANG=n
-          CONFIG_CFI_CLANG_SHADOW=n
-          EOF
-          fi
-
       - name: Patch MTK 4.14 & KernelSU-Next compatibility
         working-directory: kernel_src
         run: |
@@ -102,8 +91,9 @@ jobs:
           find drivers/ -name "Makefile" -exec sed -i 's/-Werror\b/-Wno-error/g' {} +
 
           # 修复 Linux 4.14 缺少 __poll_t / EPOLLIN / EPOLLRDNORM 导致的 KernelSU-Next 编译报错
+          # 以及 mtk-vcu/Makefile 重复链接 mtk_vcodec_mem.o 的问题
           python3 - << 'PYEOF'
-          import os
+          import os, re
           p = "drivers/kernelsu/policy/uid_policy.c"
           if os.path.exists(p):
               real_p = os.path.realpath(p)
@@ -126,6 +116,30 @@ jobs:
                   with open(real_p, "w", encoding="utf-8") as f:
                       f.write(compat + src)
                   print("Patched:", real_p)
+
+          vcu_mk = "drivers/media/platform/mtk-vcu/Makefile"
+          if os.path.exists(vcu_mk):
+              with open(vcu_mk, "r", encoding="utf-8") as f:
+                  mk = f.read()
+              count = mk.count("mtk_vcodec_mem.o")
+              print(f"mtk-vcu/Makefile mtk_vcodec_mem.o count: {count}")
+              if count > 1:
+                  seen = False
+                  new_lines = []
+                  for line in mk.splitlines(True):
+                      if "mtk_vcodec_mem.o" in line:
+                          if not seen:
+                              seen = True
+                              new_lines.append(line)
+                          else:
+                              line = re.sub(r"\bmtk_vcodec_mem\.o\b", "", line)
+                              if not re.match(r"^\s*[\w\-\$\(\)]+\s*[\+:]?=\s*$", line):
+                                  new_lines.append(line)
+                      else:
+                          new_lines.append(line)
+                  with open(vcu_mk, "w", encoding="utf-8") as f:
+                      f.writelines(new_lines)
+                  print("Deduplicated mtk_vcodec_mem.o in", vcu_mk)
           PYEOF
 
       - name: Build Kernel (Image.gz & Image.gz-dtb)
@@ -152,6 +166,18 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "${{ github.event.inputs.defconfig }}"
+
+          # 用 scripts/config 真正关闭 LTO/CFI，避免 defconfig 里的 =n 被忽略导致 LTO 链接重复符号
+          if [ "${{ github.event.inputs.disable_lto }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              -d LTO \
+              -d LTO_CLANG \
+              -d CFI \
+              -d CFI_CLANG \
+              -d CFI_CLANG_SHADOW
+            make "${MAKE_ARGS[@]}" olddefconfig
+          fi
+
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image.gz-dtb
 
       - name: Collect build outputs
