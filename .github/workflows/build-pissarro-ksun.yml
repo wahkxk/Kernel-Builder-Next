@@ -95,11 +95,38 @@ jobs:
           EOF
           fi
 
-      - name: Patch MTK 4.14 Clang -Werror compatibility
+      - name: Patch MTK 4.14 & KernelSU-Next compatibility
         working-directory: kernel_src
         run: |
           sed -i 's/bool get_dsi_doze_state()/bool get_dsi_doze_state(void)/g' drivers/gpu/drm/mediatek/mtk_dsi.c || true
           find drivers/ -name "Makefile" -exec sed -i 's/-Werror\b/-Wno-error/g' {} +
+
+          # 修复 Linux 4.14 缺少 __poll_t / EPOLLIN / EPOLLRDNORM 导致的 KernelSU-Next 编译报错
+          python3 - << 'PYEOF'
+          import os
+          p = "drivers/kernelsu/policy/uid_policy.c"
+          if os.path.exists(p):
+              real_p = os.path.realpath(p)
+              with open(real_p, "r", encoding="utf-8") as f:
+                  src = f.read()
+              compat = (
+                  "#include <linux/version.h>\n"
+                  "#include <linux/poll.h>\n"
+                  "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)\n"
+                  "typedef unsigned int __poll_t;\n"
+                  "#ifndef EPOLLIN\n"
+                  "#define EPOLLIN POLLIN\n"
+                  "#endif\n"
+                  "#ifndef EPOLLRDNORM\n"
+                  "#define EPOLLRDNORM POLLRDNORM\n"
+                  "#endif\n"
+                  "#endif\n"
+              )
+              if "typedef unsigned int __poll_t;" not in src:
+                  with open(real_p, "w", encoding="utf-8") as f:
+                      f.write(compat + src)
+                  print("Patched:", real_p)
+          PYEOF
 
       - name: Build Kernel (Image.gz & Image.gz-dtb)
         working-directory: kernel_src
